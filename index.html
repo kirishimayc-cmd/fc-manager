@@ -156,6 +156,7 @@ details summary{cursor:pointer;margin-top:10px}
 .morecount{display:block;width:auto;margin:10px 4px 0 auto;text-align:right;font-size:13px}
 td.content .badge{margin:0 6px 0 0}
 td.content .tag{margin:0 6px 0 0}td.who{white-space:nowrap}
+#contactText{width:100%;box-sizing:border-box;font:inherit;line-height:1.6}
 </style>
 </head>
 <body>
@@ -890,7 +891,7 @@ function createMemoryStorage({ disk = { file: null, conflicts: [], backups: [] }
     return d;
   }
   return {
-    init: async () => {}, status: () => 'ready', pick: async () => {}, regrant: async () => {},
+    init: async () => {}, status: () => 'ready', isOwner: async () => disk.owner !== false, pick: async () => {}, regrant: async () => {},
     deviceName: () => deviceName, setDeviceName: n => { deviceName = n; },
     load: readMerged,
     async save(data) {
@@ -1000,6 +1001,12 @@ function createDriveStorage({ fetchFn, auth, picker, local, deviceName }) {
       const merged = withSaver(mergeData(await readRemote(), data));
       await upload(fileId, merged);
       return merged;
+    },
+    // データファイルの持ち主（メインのアカウント）かどうか。共有で開いている側は false
+    async isOwner() {
+      if (!fileId) return false;
+      const meta = await getJson(`${API}/${fileId}?fields=ownedByMe`);
+      return meta.ownedByMe === true;
     },
     async lastModified() {
       if (!fileId) return 0;
@@ -1143,6 +1150,22 @@ function itemsByDay(items, ym) {
   return out;
 }
 
+// Discordなどで送る連絡文：人ごとにまとめて「名前さん（プラン）／・特典　期限まで」
+function contactText(data, items, today) {
+  const plans = data.settings.plans;
+  const pname = id => (plans.find(p => p.id === id) || {}).name || '';
+  const short = id => pname(id).replace(/プラン$/, '');
+  const date = d => { const [y, m, day] = d.split('-').map(Number); return (String(y) === today.slice(0, 4) ? '' : y + '/') + m + '/' + day; };
+  const byFan = new Map();
+  for (const i of items) { if (!byFan.has(i.fanId)) byFan.set(i.fanId, []); byFan.get(i.fanId).push(i); }
+  return [...byFan].map(([fanId, list]) => {
+    const f = data.fans[fanId] || {};
+    const plan = planOn(f, today) || (f.planHistory && f.planHistory.length ? f.planHistory.at(-1).planId : '');
+    const head = `${f.name || fanId}さん${plan ? `（${pname(plan)}）` : ''}`;
+    return [head, ...list.map(i => `・${i.perkPlan && i.perkPlan !== plan ? `【${short(i.perkPlan)}】` : ''}${i.title}　${date(i.due)}まで`)].join('\n');
+  }).join('\n\n');
+}
+
 // ---- plan-perks.js
 
 // そのプランが受けられる特典：自分のプランの特典＋下位プランの特典（上位に引き継がないものは除く）
@@ -1186,6 +1209,7 @@ const STATUS_LABEL = { active: '在籍', leftCandidate: '退会候補', left: '�
 const GROUPS = [['overdue', '期限切れ'], ['thisMonth', '今月'], ['nextMonth', '来月'], ['later', 'それ以降（個別の特典）']];
 const KIND_LABEL = { join: '入会時', interval: '◯か月ごと', birthday: '誕生日', tenure: '継続◯か月' };
 
+let isOwner = false, lastShown = [];  // isOwner: データの持ち主（メインのアカウント）だけ連絡用コピーを出す
 let storage, data, today, lastMtime = 0, page = 'dashboard', memberId = null, fanFilter = 'active', listSort = 'due', listKind = 'all', listPlan = 'all', planVer = null, setTab = 'basic', calYm = null, calDay = null, fanSort = { key: 'memberNo', dir: 'asc' }, fanPlan = 'all', fanQuery = '';
 const $ = s => document.querySelector(s);
 const h = s => String(s ?? '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
@@ -1234,17 +1258,29 @@ async function undoCell(cell, item) {
   toast(`${h(cell.title || cell.label)} を未渡しに戻しました`, () => deliverNow(item));
 }
 function itemMenu(it) {
-  const acts = [['detail', '日付・メモを入れて記録する'], ...(it.kind === 'interval' ? [['sched', '予定日を決める'], ['carry', '次の回に回す']] : []), ...(it.fanLeft ? [['dismiss', '対象外にする']] : []), ...(it.kind === 'extra' ? [['cancel', 'この特典を取り消す']] : [])];
+  const acts = [['detail', '日付・メモを入れて記録する'], ...(it.kind === 'interval' ? [['sched', '予定日を決める'], ['carry', '次の回に回す']] : []), ...(it.fanLeft ? [['dismiss', '対象外にする']] : []), ...(it.kind === 'extra' ? [['cancel', 'この特典を取り消す']] : []), ...(isOwner ? [['copy', '📋 連絡用にコピー']] : [])];
   const d = openDialog(`${fanName(it.fanId)}さん：${it.title}`, `<div class="menu">${acts.map(([k, l]) => `<button type="button" class="menuitem" data-act="${k}">${l}</button>`).join('')}</div>`);
   d.querySelectorAll('.menuitem').forEach(b => b.onclick = () => {
     d.close();
     const a = b.dataset.act;
+    if (a === 'copy') openContact([it]);
     if (a === 'detail') openDeliver(it);
     if (a === 'sched') openSchedule(it);
     if (a === 'carry') openCarry(it);
     if (a === 'dismiss') openDialog('対象外にする', `<p>${h(fanName(it.fanId))}さんの「${h(it.title)}」をリストから外します。</p><label>メモ<input name="memo" placeholder="例：退会のため"></label>`, { ok: '対象外にする', onOk: dl => commit(dismiss(data, it, dl.querySelector('[name=memo]').value, ctx())) });
     if (a === 'cancel') openDialog('特典を取り消す', `<p>${h(fanName(it.fanId))}さんの「${h(it.title)}」を取り消します。</p>`, { ok: '取り消す', danger: true, onOk: () => commit(removeRecord(data, it.extraId, ctx())) });
   });
+}
+
+// ---------- 連絡用コピー ----------
+function openContact(items) {
+  const text = contactText(data, items, today);
+  openDialog('連絡用の文', `<p class="small muted">そのままコピーできます。あいさつなどを書き足してもOKです。</p><textarea id="contactText" rows="${Math.min(16, text.split('\n').length + 2)}">${h(text)}</textarea>`, {
+    ok: '📋 コピー', wide: true, onOk: async dl => {
+      const t = dl.querySelector('#contactText').value;
+      try { await navigator.clipboard.writeText(t); } catch { const ta = dl.querySelector('#contactText'); ta.select(); document.execCommand('copy'); }
+      toast(`連絡用の文をコピーしました（${items.length}件）`);
+    } });
 }
 
 // ---------- dialog ----------
@@ -1285,6 +1321,7 @@ async function boot() {
     data = await storage.load();
     if (data) { const up = upgradeSettings(data, todayLocal(), new Date().toISOString()); if (up !== data) data = await storage.save(up); }
     lastMtime = await storage.lastModified();
+    try { isOwner = !!(storage.isOwner && await storage.isOwner()); } catch { isOwner = false; }
   } catch (e) {
     return gate('データを読み込めません', h(e.message), 'もう一度読み込む', async () => boot(), repick(storage));
   }
@@ -1490,10 +1527,11 @@ function renderList(list) {
   </div>` : ''}</div>${list.items.length ? `<div class="controls planrow"><label class="sortsel">並べ替え <select id="listSort">${[['due', '期限順'], ['name', '名前順'], ['kind', '種類順']].map(([k, l]) => `<option value="${k}" ${listSort === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label><span class="ctl-label">プラン</span><button class="planchip ${listPlan === 'all' ? 'on' : ''}" data-plan="all">すべて</button>${[...data.settings.plans].sort((a, b) => b.order - a.order).map(p => { const n = list.items.filter(i => itemPlan(i) === p.id).length; return n ? `<button class="planchip ${listPlan === p.id ? 'on' : ''}" data-plan="${p.id}" style="--c:${PLAN_COLORS[p.id] || '#777'}">${h(p.name.replace(/プラン$/, ''))} ${n}</button>` : ''; }).join('')}</div>` : ''}`;
   if (!list.items.length) return head + `<div class="empty">今月・来月に渡すものはありません 🎉</div>`;
   const shown = sortItems(filterItems(list.items, listKind).filter(i => listPlan === 'all' || itemPlan(i) === listPlan), listSort, fanName);
+  lastShown = shown;
   return head + GROUPS.map(([st, label]) => {
     const its = shown.filter(i => i.status === st);
     if (!its.length) return '';
-    return `<div class="group ${st}"><div class="glabel">${st === 'overdue' ? '⚠ ' : ''}${label}<span>${its.length}</span></div>${its.map(itemRow).join('')}</div>`;
+    return `<div class="group ${st}"><div class="glabel">${st === 'overdue' ? '⚠ ' : ''}${label}<span>${its.length}</span>${isOwner ? `<button type="button" class="link small copygrp" data-st="${st}" title="誰の・何プランの・何の特典が・いつまでかを、Discordに貼れる文にします">📋 連絡用にコピー</button>` : ''}</div>${its.map(itemRow).join('')}</div>`;
   }).join('') || '<div class="empty">この種類の渡すものはありません</div>';
 }
 
@@ -1636,6 +1674,7 @@ function wire(list) {
   document.querySelectorAll('.kindchip').forEach(b => b.onclick = () => { listKind = b.dataset.kind; render(); });
   document.querySelectorAll('.verbtn').forEach(b => b.onclick = () => { planVer = b.dataset.ver; render(); });
   document.querySelectorAll('#list .planchip').forEach(b => b.onclick = () => { listPlan = b.dataset.plan; render(); });
+  document.querySelectorAll('.copygrp').forEach(b => b.onclick = () => openContact(lastShown.filter(i => i.status === b.dataset.st)));
   const extraItems = page === 'member' && memberId ? computeList(data, today, { fanId: memberId, untilMonths: 12 }).items
     : page === 'dashboard' ? computeList(data, today, { untilMonths: 14 }).items : [];
   const byKey = Object.fromEntries([...list.items, ...extraItems].map(i => [i.key, i]));
