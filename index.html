@@ -212,6 +212,7 @@ const PLAN_DEFS = [
   ['toriko', '虜プラン', 500], ['keiai', '敬愛プラン', 3000], ['suuhai', '崇拝プラン', 5000],
   ['ketsuniku', '血肉プラン', 10000], ['kyoai', '狂愛プラン', 30000],
 ];
+const NEW_COUNT_FROM = '2026-12-01';   // 新しい継続特典は全員ここから数え直す（よーいどん）
 const OLD_RULES_UNTIL = '2026-11-30';   // 11月までは旧の特典内容、12/1から新
 
 function oldPlanPerks() {
@@ -249,11 +250,11 @@ function defaultSettings() {
       { id: 'birthday', kind: 'birthday', planIds: ['ketsuniku', 'kyoai'], label: 'お誕生日ビデオレター' },
       { id: 'tenure-12', kind: 'tenure', planIds: all, months: 12, label: '12か月継続特典',
         labelByPlan: { toriko: 'デジタル特典', keiai: 'ステッカー特典', suuhai: 'チャーム特典', ketsuniku: 'フィジカルグッズ特典', kyoai: 'フィジカルグッズ＆私物特典' },
-        before: { until: OLD_RULES_UNTIL, labelByPlan: OLD_TENURE } },
+        before: { until: OLD_RULES_UNTIL, labelByPlan: OLD_TENURE }, countFrom: NEW_COUNT_FROM },
     ],
     planPerks: defaultPlanPerks(),
     planPerksBefore: { until: OLD_RULES_UNTIL, perks: oldPlanPerks() },
-    rulesVersion: 4,
+    rulesVersion: 5,
     updatedAt: '1970-01-01T00:00:00.000Z',
   };
 }
@@ -266,12 +267,14 @@ const planByName = (s, name) => s.plans.find(p => p.name === String(name).trim()
 // 以前に保存された設定を新しい既定に合わせる（1回だけ）。ユーザーが消したルールは戻さない。
 function upgradeSettings(data, today, now) {
   const st = data.settings || {};
-  if ((st.rulesVersion || 1) >= 4) return data;
+  if ((st.rulesVersion || 1) >= 5) return data;
   const next = JSON.parse(JSON.stringify(data));
   if ((st.rulesVersion || 1) < 2) upgradeTo2(next, today);
   if ((st.rulesVersion || 1) < 3) upgradeTo3(next);
-  upgradeTo4(next, now);
-  next.settings.rulesVersion = 4;
+  if ((st.rulesVersion || 1) < 4) upgradeTo4(next, now);
+  const t12 = next.settings.rules.find(r => r.id === 'tenure-12');
+  if (t12 && !t12.countFrom) t12.countFrom = NEW_COUNT_FROM;
+  next.settings.rulesVersion = 5;
   next.settings.updatedAt = now;
   return next;
 }
@@ -410,9 +413,11 @@ function confirmLeft(data, memberNo, date) {
 
 // ---- tenure.js
 
-function reachDate(fan, months) {
+// from を渡すと、その日以降の在籍だけを数える（新ルールの数え直し）
+function reachDate(fan, months, from = null) {
   let accM = 0, accD = 0;
-  for (const p of fan.periods) {
+  const periods = !from ? fan.periods : fan.periods.filter(p => p.end === null || compare(p.end, from) >= 0).map(p => ({ start: compare(p.start, from) < 0 ? from : p.start, end: p.end }));
+  for (const p of periods) {
     const cand = addDays(addMonths(p.start, months - accM), -accD);
     if (p.end === null || compare(cand, p.end) <= 0) return cand;
     const d = diffMonthsDays(p.start, p.end);
@@ -431,6 +436,17 @@ function planOn(fan, date) {
 // 旧（〜11/30）か新（12/1〜）か：今日の日付で決める
 const isOld = (rule, today) => !!(rule && rule.before && compare(today, rule.before.until) <= 0);
 // 上位プランは下位プランの継続特典も受け取る：「自分の特典（＋下位の特典・…）」
+// 継続特典の権利日：countFrom があるルールは「旧ルールで11/30までに届いた分（旧の内容）」＋「countFromから数え直した分（キーに@countFrom）」
+function tenureDates(fan, rule) {
+  if (!rule.countFrom) { const due = reachDate(fan, rule.months); return due ? [{ due, tag: '' }] : []; }
+  const out = [];
+  const old = reachDate(fan, rule.months);
+  if (old && compare(old, rule.countFrom) < 0) out.push({ due: old, tag: '' });
+  const nu = reachDate(fan, rule.months, rule.countFrom);
+  if (nu) out.push({ due: nu, tag: '@' + rule.countFrom });
+  return out;
+}
+
 function tenureLabel(rule, planId, today, plans = null) {
   const labels = isOld(rule, today) ? rule.before.labelByPlan : rule.labelByPlan;
   const own = (labels && labels[planId]) || rule.label;
@@ -493,19 +509,20 @@ function generate(data, today) {
           }
         }
       } else if (rule.kind === 'tenure') {
-        const due = reachDate(fan, rule.months);
-        if (!due) continue;
+       for (const { due, tag } of tenureDates(fan, rule)) {
         const plan = planOn(fan, due);
         if (!plan || !rule.planIds.includes(plan)) continue;
         // 自分のプランの分＋下位プランの分を、1つずつ別の行で出す（上位プランは下位の特典も受け取る）
         const plans = data.settings.plans, me = plans.find(p => p.id === plan);
         const lower = me ? [...plans].filter(p => p.order < me.order && rule.planIds.includes(p.id)).sort((a, b) => b.order - a.order) : [];
-        for (const [p, key] of [[plan, `${rule.id}|${fan.memberNo}|${rule.months}`], ...lower.map(p => [p.id, `${rule.id}|${fan.memberNo}|${rule.months}|${p.id}`])]) {
-          const label = tenureLabel(rule, p, today);
+        const k0 = `${rule.id}|${fan.memberNo}|${rule.months}${tag}`;
+        for (const [p, key] of [[plan, k0], ...lower.map(p => [p.id, `${k0}|${p.id}`])]) {
+          const label = tenureLabel(rule, p, due);
           if (p !== plan && !(rule.labelByPlan && rule.labelByPlan[p])) continue;
-          items.push({ ...base, key, ruleId: rule.id, kind: rule.kind, perkPlan: p, due,
+          items.push({ ...base, key, ruleId: rule.id, kind: rule.kind, perkPlan: p, due, ...(rule.countFrom && !tag ? { oldPerk: true } : {}),
             title: label.includes(`${rule.months}か月`) ? label : `${rule.months}か月継続：${label}` });
         }
+       }
       }
     }
   }
@@ -614,7 +631,7 @@ function fanPerkGrid(data, fanId, today) {
   }
   const out = [];
   for (const row of rows.values()) {
-    let cells = row.cells.sort((a, b) => (row.kind === 'tenure' ? Number(a.key.split('|')[2]) - Number(b.key.split('|')[2]) : compare(a.periodStart || a.due, b.periodStart || b.due)));
+    let cells = row.cells.sort((a, b) => (row.kind === 'tenure' ? compare(a.due, b.due) || parseInt(a.key.split('|')[2]) - parseInt(b.key.split('|')[2]) : compare(a.periodStart || a.due, b.periodStart || b.due)));
     if (row.kind === 'interval') {
       const firstFuture = cells.findIndex(c => compare(c.periodStart, today) > 0);
       if (firstFuture >= 0) cells = cells.slice(0, firstFuture + 1);
@@ -625,7 +642,7 @@ function fanPerkGrid(data, fanId, today) {
       const due = s && s.scheduledDate ? s.scheduledDate : c.due;
       const by = settledBy.get(c.key) || [];
       const label = row.kind === 'interval' ? (row.months === 1 ? c.periodStart.slice(0, 7) : c.periodStart.slice(0, 7) + '〜')
-        : row.kind === 'tenure' ? c.key.split('|')[2] + 'か月' + (c.key.split('|')[3] ? '・' + ((data.settings.plans.find(p => p.id === c.key.split('|')[3]) || {}).name || '').replace(/プラン$/, '') : '') : row.kind === 'birthday' ? c.key.split('|')[2]
+        : row.kind === 'tenure' ? parseInt(c.key.split('|')[2]) + 'か月' + (c.oldPerk ? '（旧）' : '') + (c.key.split('|')[3] ? '・' + ((data.settings.plans.find(p => p.id === c.key.split('|')[3]) || {}).name || '').replace(/プラン$/, '') : '') : row.kind === 'birthday' ? c.key.split('|')[2]
         : row.kind === 'extra' ? c.title : c.title;
       let state;
       if (by.some(r => r.type !== 'dismissed')) state = 'done';
@@ -1435,7 +1452,7 @@ function renderPlans() {
         ${x.inherited.map(g => `<h4>▼ ${pn(g.planId)}から</h4><ul class="plain">${g.perks.map(perk).join('')}</ul>`).join('')}
         ${x.notes.length ? x.notes.map(n => `<p class="small excl">※ ${h(n)}</p>`).join('') : ''}
         ${x.excluded.length ? `<p class="small excl">対象外：${x.excluded.map(e => h(e.name)).join('、')}</p>` : ''}
-        <div class="pc-tenure">🎁 12か月継続特典：<b>${h(x.tenure)}</b></div></section>`;
+        <div class="pc-tenure">🎁 12か月継続特典：<b>${h(x.tenure)}</b>${(() => { const t = data.settings.rules.find(r => r.id === 'tenure-12'); return t && t.countFrom && !x.old ? `<div class="muted small">${ymd(t.countFrom)}から全員いっせいに数え始めます（それより前の在籍は数えません）</div>` : t && t.countFrom ? `<div class="muted small">${ymd(t.before.until)}までに12か月になった人の分です</div>` : ''; })()}</div></section>`;
     }).join('')}</div>`;
 }
 
@@ -1459,8 +1476,8 @@ function renderDashboard(list) {
   const soon = addMonths(today, 2);
   const milestones = [];
   for (const f of active) for (const r of data.settings.rules.filter(r => r.kind === 'tenure')) {
-    const d = reachDate(f, r.months);
-    if (d && compare(d, today) >= 0 && compare(d, soon) <= 0) milestones.push({ f, months: r.months, d, label: tenureLabel(r, planOn(f, d), today, data.settings.plans) });
+    for (const { due: d } of tenureDates(f, r))
+      if (compare(d, today) >= 0 && compare(d, soon) <= 0) milestones.push({ f, months: r.months, d, label: tenureLabel(r, planOn(f, d), d, data.settings.plans) });
   }
   milestones.sort((a, b) => compare(a.d, b.d));
   const recent = addMonths(today, -1);
@@ -1599,7 +1616,7 @@ function renderRosterTable() {
   const planOrder = id => (planById(data.settings, id) || { order: -1 }).order;
   const rows = sortFanRows(all.filter(pred).filter(f => fanPlan === 'all' || curPlan(f) === fanPlan).filter(f => !q || f.name.toLowerCase().includes(q) || String(f.memberNo) === q).map(f => {
     const cur = curPlan(f);
-    const next = data.settings.rules.filter(r => r.kind === 'tenure').map(r => reachDate(f, r.months)).filter(d => d && compare(d, today) >= 0).sort()[0] || null;
+    const next = data.settings.rules.filter(r => r.kind === 'tenure').flatMap(r => tenureDates(f, r).map(x => x.due)).filter(d => compare(d, today) >= 0).sort()[0] || null;
     return { f, memberNo: f.memberNo, name: f.name, plan: planOrder(cur), planId: cur, status: ['active', 'leftCandidate', 'left'].indexOf(f.status), months: tenureMonths(f), next, birthday: f.birthday };
   }), fanSort.key, fanSort.dir);
   const cols = [['memberNo', 'No', 'num'], ['name', '名前', ''], ['plan', 'プラン', ''], ['status', '状態', ''], ['months', '在籍', 'r'], ['next', '次の継続特典', ''], ['birthday', '誕生日', '']];
@@ -1626,7 +1643,7 @@ function perkTag(r) {
   if (r.key.startsWith('extra|')) return '<span class="tag">個別</span>';
   const rule = ruleOf(r.key);
   if (rule && rule.kind === 'tenure' && r.key.split('|')[3]) return badge(r.key.split('|')[3]);
-  if (rule && rule.kind === 'tenure' && f) { const d = reachDate(f, rule.months); return badge((d && planOn(f, d)) || curPlanOf(f)); }
+  if (rule && rule.kind === 'tenure' && f) { const tag = (r.key.split('|')[2].match(/@.*/) || [''])[0]; const d = (tenureDates(f, rule).find(x => x.tag === tag) || {}).due; return badge((d && planOn(f, d)) || curPlanOf(f)); }
   return badge((rule && perkOriginPlan(data.settings, rule.id)) || (f && curPlanOf(f)));
 }
 const curPlanOf = f => planOn(f, today) || (f.planHistory.at(-1) || {}).planId;
@@ -1758,7 +1775,7 @@ function renderMember() {
     .sort((a, b) => compare(b.date || b.updatedAt, a.date || a.updatedAt));
   const migrated = Object.values(data.records).filter(r => r.fanId === f.memberNo && !r.deleted && r.type === 'migrated');
   const [bm, bd] = (f.birthday || '-').split('-');
-  const next = data.settings.rules.filter(r => r.kind === 'tenure').map(r => reachDate(f, r.months)).filter(d => d && compare(d, today) >= 0).sort()[0];
+  const next = data.settings.rules.filter(r => r.kind === 'tenure').flatMap(r => tenureDates(f, r).map(x => x.due)).filter(d => compare(d, today) >= 0).sort()[0];
   return `<div id="memberPage">
     <button class="link" id="backToRoster">← 会員名簿に戻る</button>
     <section class="panel memberhead">
